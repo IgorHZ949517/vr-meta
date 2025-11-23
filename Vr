@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <title>VR Camera + PC Screen (Manual WebRTC)</title>
+  <style>
+    :root{--pc-window-w:30%;--pc-window-h:20%;}
+    html,body{height:100%;margin:0;background:#000;color:#fff;font-family:Inter,Arial,Helvetica,sans-serif}
+    /* VR split */
+    #vr-container{display:flex;width:100vw;height:100vh;overflow:hidden}
+    .view{position:relative;width:50%;height:100%;overflow:hidden}
+    .cam-full{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;background:#000}
+    .pc-window{position:absolute;width:var(--pc-window-w);height:var(--pc-window-h);right:5%;bottom:5%;border-radius:12px;background:#000;box-shadow:0 8px 24px rgba(0,0,0,.8);object-fit:contain}
+    /* Control panel */
+    #panel{position:fixed;left:10px;top:10px;width:360px;max-width:calc(100vw - 20px);background:rgba(0,0,0,0.6);backdrop-filter:blur(6px);padding:12px;border-radius:10px;border:1px solid rgba(255,255,255,0.06);z-index:999}
+    #panel h3{margin:0 0 8px 0;font-size:14px}
+    #panel select,#panel textarea,#panel button{width:100%;box-sizing:border-box;margin-top:6px;padding:8px;border-radius:6px;border:1px solid #333;background:#0e0e0e;color:#fff}
+    #panel textarea{height:120px;font-family:monospace;font-size:12px;white-space:pre-wrap;overflow:auto}
+    #status{margin-top:8px;font-size:12px;color:#bfbfbf}
+    .small{font-size:12px;padding:6px}
+    .row{display:flex;gap:8px}
+    .row button{flex:1}
+    @media (max-width:600px){ #panel{width:calc(100vw - 20px);left:10px;top:8px} }
+  </style>
+</head>
+<body>
+  <div id="vr-container">
+    <div class="view">
+      <video id="camL" class="cam-full" autoplay playsinline muted></video>
+      <video id="pcL" class="pc-window" autoplay playsinline muted></video>
+    </div>
+    <div class="view">
+      <video id="camR" class="cam-full" autoplay playsinline muted></video>
+      <video id="pcR" class="pc-window" autoplay playsinline muted></video>
+    </div>
+  </div>
+
+  <div id="panel" aria-live="polite">
+    <h3>Modo & Sinalização (Manual)</h3>
+    <label>Escolha o papel:</label>
+    <select id="role">
+      <option value="auto">Detectar automaticamente</option>
+      <option value="sender">PC — Enviar tela</option>
+      <option value="receiver">Celular — Receber</option>
+    </select>
+
+    <div id="controls">
+      <div style="margin-top:8px">
+        <button id="startBtn" class="small">Iniciar</button>
+      </div>
+
+      <div style="margin-top:8px">
+        <label>SDP (Offer / Answer) — Copie e cole manualmente:</label>
+        <textarea id="sdpBox" placeholder="Aqui aparecerá o Offer/Answer gerado (copie/cole)"></textarea>
+      </div>
+
+      <div class="row" style="margin-top:8px">
+        <button id="genOffer" class="small">Gerar Offer (PC)</button>
+        <button id="applyAnswer" class="small">Aplicar Answer (PC)</button>
+      </div>
+
+      <div class="row" style="margin-top:8px">
+        <button id="applyOffer" class="small">Aplicar Offer (Celular)</button>
+        <button id="genAnswer" class="small">Gerar Answer (Celular)</button>
+      </div>
+
+      <div id="status">Status: pronto</div>
+    </div>
+  </div>
+
+  <script>
+    // Elementos
+    const camL = document.getElementById('camL');
+    const camR = document.getElementById('camR');
+    const pcL = document.getElementById('pcL');
+    const pcR = document.getElementById('pcR');
+
+    const roleSel = document.getElementById('role');
+    const startBtn = document.getElementById('startBtn');
+    const genOfferBtn = document.getElementById('genOffer');
+    const applyAnswerBtn = document.getElementById('applyAnswer');
+    const applyOfferBtn = document.getElementById('applyOffer');
+    const genAnswerBtn = document.getElementById('genAnswer');
+    const sdpBox = document.getElementById('sdpBox');
+    const statusDiv = document.getElementById('status');
+
+    let pc = null;
+    let localStream = null;
+    let role = 'auto';
+
+    function logStatus(msg){ statusDiv.textContent = 'Status: ' + msg; }
+
+    function isMobileUA(){ return /Android|iPhone|iPad|iPod/i.test(navigator.userAgent); }
+
+    // UTIL: espera coleta ICE completa (retorna quando iceGatheringState == 'complete')
+    function waitForIceComplete(pc) {
+      return new Promise(resolve => {
+        if (pc.iceGatheringState === 'complete') return resolve();
+        function check(e){
+          if (pc.iceGatheringState === 'complete') {
+            pc.removeEventListener('icegatheringstatechange', check);
+            resolve();
+          }
+        }
+        pc.addEventListener('icegatheringstatechange', check);
+        // também monitora candidate nulo (compatibilidade)
+        pc.addEventListener('icecandidate', function cb(evt){
+          if (!evt.candidate) {
+            pc.removeEventListener('icecandidate', cb);
+            // but still wait for icegatheringstatechange if needed
+          }
+        });
+      });
+    }
+
+    // Cria RTCPeerConnection com handlers
+    function createPeerConnection(onTrack) {
+      const configuration = { iceServers: [{ urls: ["stun:stun.l.google.com:19302"] }] };
+      const pcLocal = new RTCPeerConnection(configuration);
+      pcLocal.ontrack = (ev)=>{ if(onTrack) onTrack(ev); };
+      pcLocal.onconnectionstatechange = ()=>logStatus('pc connectionState: ' + pcLocal.connectionState);
+      pcLocal.oniceconnectionstatechange = ()=>logStatus('iceState: ' + pcLocal.iceConnectionState);
+      return pcLocal;
+    }
+
+    // Iniciar (apenas prepara a UI / detecta papel)
+    startBtn.onclick = async ()=>{
+      role = roleSel.value === 'auto' ? (isMobileUA() ? 'receiver' : 'sender') : roleSel.value;
+      logStatus('Modo selecionado: ' + role);
+
+      // Se receiver (celular) precisamos da câmera já para o fundo
+      if (role === 'receiver') {
+        try {
+          const cam = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false });
+          camL.srcObject = cam;
+          camR.srcObject = cam.clone ? cam.clone() : cam; // clone se suportado
+          logStatus('Câmera ativada (fundo)');
+        } catch (err) {
+          alert('Erro ao ativar câmera: ' + err);
+          logStatus('erro câmera');
+        }
+      } else {
+        // sender (PC) não mostra camera, apenas prepara preview opcional (captura será feita ao gerar offer)
+        camL.style.display = 'none';
+        camR.style.display = 'none';
+        logStatus('Pronto para gerar Offer (captura de tela quando solicitado)');
+      }
+    };
+
+    // GERAR OFFER (PC) - captura a tela e adiciona tracks
+    genOfferBtn.onclick = async ()=>{
+      try {
+        if (role !== 'sender') {
+          role = 'sender';
+          roleSel.value = 'sender';
+        }
+        logStatus('Solicitando captura de tela...');
+        const screenStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+        // opcional: mostrar preview local no pcL/pcR
+        pcL.srcObject = screenStream;
+        pcR.srcObject = screenStream.clone ? screenStream.clone() : screenStream;
+
+        // criar pc e adicionar tracks
+        pc = createPeerConnection(evt=> {
+          // não esperado no sender, mas deixamos handler
+          console.log('ontrack sender', evt);
+        });
+
+        // adiciona tracks
+        for (const t of screenStream.getVideoTracks()) pc.addTrack(t, screenStream);
+
+        logStatus('Criando offer...');
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+
+        logStatus('Aguardando coleta de ICE...');
+        await waitForIceComplete(pc);
+
+        // agora localDescription terá candidates
+        const out = JSON.stringify(pc.localDescription);
+        sdpBox.value = out;
+        logStatus('Offer gerado — copie e cole no celular (Receber).');
+      } catch (err) {
+        alert('Erro gerar offer: ' + err);
+        console.error(err);
+        logStatus('erro offer');
+      }
+    };
+
+    // APLICAR ANSWER (PC) - cola o answer do celular
+    applyAnswerBtn.onclick = async ()=>{
+      try {
+        if (!pc) return alert('Primeiro gere o Offer no PC.');
+        const text = sdpBox.value.trim();
+        if (!text) return alert('Cole o Answer no campo de texto e clique aqui.');
+        const answer = JSON.parse(text);
+        await pc.setRemoteDescription(answer);
+        logStatus('Answer aplicado. Conexão iniciada (aguarde).');
+      } catch (err) {
+        alert('Erro aplicar answer: ' + err);
+        console.error(err);
+        logStatus('erro aplicar answer');
+      }
+    };
+
+    // APLICAR OFFER (CELULAR) - cola offer do PC, cria answer com câmera + resposta
+    applyOfferBtn.onclick = async ()=>{
+      try {
+        if (role !== 'receiver') {
+          role = 'receiver';
+          roleSel.value = 'receiver';
+        }
+        const text = sdpBox.value.trim();
+        if (!text) return alert('Cole o Offer do PC no campo de texto antes.');
+        const offer = JSON.parse(text);
+
+        // criar pc receptor
+        pc = createPeerConnection(ev=>{
+          // quando chegar track remoto (a tela do PC)
+          if (ev.streams && ev.streams[0]) {
+            pcL.srcObject = ev.streams[0];
+            try { pcR.srcObject = ev.streams[0].clone(); } catch(e){ pcR.srcObject = ev.streams[0]; }
+            logStatus('Recebendo stream do PC.');
+          } else if (ev.track) {
+            // fallback: criar um MediaStream com o track
+            const ms = new MediaStream([ev.track]);
+            pcL.srcObject = ms; pcR.srcObject = ms.clone ? ms.clone() : ms;
+            logStatus('Recebendo track do PC.');
+          }
+        });
+
+        // adicionar a câmera local (fundo) como stream local (OPCIONAL — não precisa enviar)
+        try {
+          const cam = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false });
+          camL.srcObject = cam;
+          camR.srcObject = cam.clone ? cam.clone() : cam;
+          // Nota: não estamos enviando a câmera para o PC (não adicionamos track ao peer), pois só queremos receber a tela.
+        } catch (err) {
+          console.warn('Não foi possível ativar câmera agora: ', err);
+        }
+
+        await pc.setRemoteDescription(offer);
+
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+
+        logStatus('Gerando Answer e aguardando ICE...');
+        await waitForIceComplete(pc);
+
+        // entrega answer para o usuário copiar
+        sdpBox.value = JSON.stringify(pc.localDescription);
+        logStatus('Answer gerado — copie e cole de volta no PC.');
+      } catch (err) {
+        alert('Erro aplicar offer / gerar answer: ' + err);
+        console.error(err);
+        logStatus('erro gerar answer');
+      }
+    };
+
+    // GERAR ANSWER (ALTERNATIVA) - gera apenas answer se já aplicou offer (botão separado)
+    genAnswerBtn.onclick = async ()=>{
+      try {
+        if (!pc) return alert('Antes aplique o Offer (Aplica Offer).');
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        await waitForIceComplete(pc);
+        sdpBox.value = JSON.stringify(pc.localDescription);
+        logStatus('Answer gerado — copie e cole de volta no PC.');
+      } catch (err) {
+        alert('Erro gerar answer: ' + err);
+        console.error(err);
+        logStatus('erro gerar answer (btn)');
+      }
+    };
+
+    // Inicial: esconder botões que não fazem sentido até iniciar; habilitar conforme role
+    function updateButtonsForRole(r) {
+      if (r === 'sender') {
+        genOfferBtn.disabled = false;
+        applyAnswerBtn.disabled = false;
+        applyOfferBtn.disabled = true;
+        genAnswerBtn.disabled = true;
+      } else if (r === 'receiver') {
+        genOfferBtn.disabled = true;
+        applyAnswerBtn.disabled = true;
+        applyOfferBtn.disabled = false;
+        genAnswerBtn.disabled = false;
+      } else {
+        genOfferBtn.disabled = false;
+        applyAnswerBtn.disabled = false;
+        applyOfferBtn.disabled = false;
+        genAnswerBtn.disabled = false;
+      }
+    }
+    roleSel.onchange = ()=> updateButtonsForRole(roleSel.value === 'auto' ? (isMobileUA() ? 'receiver' : 'sender') : roleSel.value);
+    updateButtonsForRole(isMobileUA() ? 'receiver' : 'sender');
+
+    // Autostart pequeno: detecta mobile -> switch to receiver default
+    (function autoDetect(){
+      if (isMobileUA()) roleSel.value = 'receiver';
+      else roleSel.value = 'sender';
+      updateButtonsForRole(roleSel.value);
+    })();
+
+    // Nota: o fluxo ideal (PC ↔ Celular):
+    // 1) No PC: Start -> Gerar Offer -> copiar offer
+    // 2) No Celular: Start -> colar offer -> Aplicar Offer -> aguardar Answer
+    // 3) No PC: colar answer -> Aplicar Answer
+    //
+    // O código aguarda ICE gather completo antes de apresentar SDP para reduzir troca adicional de candidates.
+
+  </script>
+</body>
+</html>
